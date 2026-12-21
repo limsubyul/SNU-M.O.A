@@ -1,0 +1,148 @@
+# SNU MOA: 서울대 비교과 상세 페이지를 매일 브라우저로 열어 읽고, 구글시트(snu moa_2)의 details 탭으로 보냅니다.
+# 대기열은 사람이 여는 것처럼 정상적으로 기다리며, 우회하지 않습니다. 하루 최대 15쪽, 5초 간격.
+# 필요한 비밀값(Settings → Secrets and variables → Actions): MOA_EXEC_URL(시트 웹 앱의 /exec 주소), MOA_SYNC_KEY(시트 메뉴에서 만든 열쇠)
+# 사이트 모양이 바뀌면 아래 CONFIG 부분만 고치면 되는 경우가 많습니다.
+name: 비교과 상세 정보 읽기
+on:
+  schedule:
+    - cron: '23 22 * * *'   # 한국 시간 매일 오전 7시 23분 무렵 (GitHub 사정으로 늦어질 수 있어요)
+  workflow_dispatch:          # Actions 탭의 Run workflow 버튼
+permissions:
+  contents: read
+concurrency:
+  group: extra-details
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: 브라우저 설치
+        run: |
+          npm init -y > /dev/null
+          npm install playwright@1.49.1 > /dev/null
+          npx playwright install --with-deps chromium > /dev/null
+      - name: 상세 페이지 읽어 시트로 보내기
+        env:
+          MOA_EXEC_URL: ${{ secrets.MOA_EXEC_URL }}
+          MOA_SYNC_KEY: ${{ secrets.MOA_SYNC_KEY }}
+        run: |
+          cat > read.mjs <<'JS'
+          // SNU MOA: 서울대 비교과 상세 페이지를 브라우저로 열어 읽고, 구글시트(웹 앱)의 details 탭으로 보냅니다.
+          import { chromium } from 'playwright';
+          import fs from 'fs';
+
+          /* ===== 사이트 모양이 바뀌면 보통 여기만 고칩니다 ===== */
+          const CONFIG = {
+            VIEW_URL: 'https://extra.snu.ac.kr/ptfol/pgm/view.do?dataSeq=',
+            MAX_PAGES: 15,        // 하루에 여는 상세 페이지 수
+            GAP_MS: 5000,         // 페이지 사이에 쉬는 시간
+            WAIT_MS: 60000,       // 대기열을 기다리는 최대 시간
+            TITLE: '.smry_info .tit',       // 행사 제목
+            SUMMARY: '.smry_info',          // 신청기간, 활동기간이 있는 윗부분
+            SECTION_TITLE: '.cont_tit',     // "프로그램 주요내용", "강좌 정보" 같은 칸 제목
+            BODY: '프로그램 주요내용',
+            LESSONS: '강좌 정보',
+            APPLY: '신청기간', ACT: '활동기간', NATION: '국적', WHO: '신청신분'
+          };
+          /* ================================================== */
+
+          const URL = process.env.MOA_EXEC_URL, KEY = process.env.MOA_SYNC_KEY;
+          const log = [];
+          const say = (s) => { console.log(s); log.push(s); };
+
+          async function sheet(action, extra = {}) {
+            const res = await fetch(URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: KEY, action, ...extra }), redirect: 'follow' });
+            const text = await res.text();
+            let j; try { j = JSON.parse(text); } catch { throw new Error(`시트가 알 수 없는 답을 보냈어요 (응답 ${res.status}). Apps Script를 "새 버전"으로 배포했는지 확인하세요.`); }
+            if (!j.ok) throw new Error('시트가 거절했어요: ' + j.error);
+            return j;
+          }
+
+          function readPage(C) { // 브라우저 안에서 돌아갑니다 (북마크 버튼과 같은 방식)
+            const D = document;
+            const tidy = (s) => String(s || '').replace(/[\s\u00a0]+/g, ' ').trim();
+            const txt = (n) => (n ? tidy(n.innerText || n.textContent) : '');
+            const field = (root, label) => { let hit = ''; root.querySelectorAll('dl').forEach((dl) => { const dt = dl.querySelector('dt'); if (!hit && dt && tidy(dt.textContent) === label && !dl.querySelector('select,input[type=text]')) hit = txt(dl.querySelector('dd')); }); return hit; };
+            const when = (s) => { const out = []; s.replace(/(\d{4})\.(\d{2})\.(\d{2})\.?(?:\s*(\d{2}:\d{2}))?/g, (m, y, mo, d, t) => { out.push(`${y}-${mo}-${d}${t ? ' ' + t : ''}`); return m; }); return out.length ? out[0] + ' ~ ' + (out[1] || out[0]) : ''; };
+            const hide = (s) => s.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, '[email]')
+              .replace(/\+?82[-\s.)]*\d{1,2}[-\s.)]*\d{3,4}[-\s.]?\d{4}/g, '[phone]')
+              .replace(/(^|[^\d.])(?!20\d\d-20\d\d)(0\d{1,2}[-\s.)]+)?\d{3,4}-\d{4}(?!\d)/g, '$1[phone]')
+              .replace(/01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}/g, '[phone]')
+              .replace(/https?:\/\/\S*(zoom\.us\/(j|my|s)\/|meet\.google\.com|teams\.(microsoft|live)\.com)\S*/gi, '[meeting link]')
+              .replace(/(passcode|password|비밀번호|암호)(\s*[:：=]\s*)\S+/gi, '$1$2[hidden]');
+            const box = D.querySelector(C.SUMMARY), title = txt(D.querySelector(C.TITLE));
+            let p = {}, original = '';
+            D.querySelectorAll('[data-params]').forEach((n) => { let o = {}; try { o = JSON.parse(n.getAttribute('data-params')) || {}; } catch { return; }
+              if (o.pgmSeq && !p.pgmSeq) p = o;
+              if (o.encFileGrpSeq && o.encFileSeq && !original) original = `https://extra.snu.ac.kr/comm/cmfile/download.do?encFileGrpSeq=${o.encFileGrpSeq}&encFileSeq=${o.encFileSeq}`; });
+            const part = {}; D.querySelectorAll(C.SECTION_TITLE).forEach((h) => { part[txt(h)] = h.parentElement; });
+            const bodyBox = part[C.BODY], lessons = part[C.LESSONS];
+            const missing = [];
+            if (!box) missing.push('윗부분(' + C.SUMMARY + ')');
+            if (!p.pgmSeq) missing.push('행사 번호(data-params)');
+            if (!bodyBox && !lessons) missing.push(`"${C.BODY}"와 "${C.LESSONS}" 칸`);
+            const body = bodyBox ? tidy((bodyBox.innerText || '').replace(/\n\s*\n+/g, '\n').replace(/\n/g, ' / ')).replace(new RegExp('^' + C.BODY + '( \\/)?'), '') : '';
+            const apply = box ? when(field(box, C.APPLY)).split(' ~ ')[1] || '' : '';
+            const act = box ? when(field(box, C.ACT)) : '';
+            const sessions = []; let cur = {};
+            if (lessons) lessons.querySelectorAll('tr').forEach((tr) => { const k = txt(tr.querySelector('th:not(.bg2)')), v = txt(tr.querySelector('td'));
+              if (k === '강좌명') cur = { name: v };
+              if (/장소$/.test(k)) cur.place = v;
+              if (/기간$/.test(k) && when(v)) sessions.push(when(v) + ' @ ' + (cur.place || '').replace(/[#@|]/g, ' ') + ' # ' + (cur.name || '').replace(/[#@|]/g, ' ')); });
+            if (!sessions.length && act) sessions.push(act + ' @  # ');
+            const isPicture = (src) => src && !/\/common\//.test(src);
+            const rep = D.querySelector('#repnImg, .thumb_wrap img'), poster = rep && isPicture(rep.getAttribute('src')) ? rep.src : '';
+            let full = '';
+            if (bodyBox) bodyBox.querySelectorAll('img').forEach((i) => { if (!full && isPicture(i.getAttribute('src')) && i.naturalWidth >= 300 && i.naturalHeight >= 300) full = i.src; });
+            if (!full) D.querySelectorAll('.ul_file a[href*="download.do"]').forEach((a) => { if (!full && /\.(png|jpe?g|webp)\s*$/i.test(txt(a))) full = a.href; });
+            if (!full && poster) full = original;
+            if (!/^https:\/\/extra\.snu\.ac\.kr\/comm\/cmfile\//.test(full)) full = '';
+            const cap = (txt(box).match(/정원\s*(\d+)\s*명/) || D.body.innerText.match(/정원\s*(\d+)\s*명/) || [])[1] || '';
+            const id = p.pgmSeq ? 'x' + (p.pgmType || 'PGM01') + p.pgmSeq : '';
+            const row = [id, title, apply, field(D, C.NATION), field(D, C.WHO), cap, sessions.slice(0, 40).join(' || '), poster, full, hide(body).slice(0, 6000)]
+              .map((s) => { s = tidy(s).replace(/"/g, '”'); return /^[=+\-@']/.test(s) ? ' ' + s : s; });
+            return { id, row, missing };
+          }
+
+          let kind = 'ok', message = '', exitCode = 0;
+          const browser = await chromium.launch();
+          try {
+            if (!URL || !KEY) throw Object.assign(new Error('GitHub Secrets에 MOA_EXEC_URL과 MOA_SYNC_KEY를 넣어 주세요.'), { kind: '설정' });
+            const todo = (await sheet('todo')).items || [];
+            say(`시트가 알려 준 행사: ${todo.length}건 (오늘은 최대 ${CONFIG.MAX_PAGES}건)`);
+            const page = await (await browser.newContext({ locale: 'ko-KR', timezoneId: 'Asia/Seoul' })).newPage();
+            let status = 0;
+            page.on('response', (r) => { if (r.request().isNavigationRequest() && r.request().frame() === page.mainFrame()) status = r.status(); });
+            const rows = [], broken = [];
+            let opened = 0, timeouts = 0, blocked = 0;
+            for (const item of todo.slice(0, CONFIG.MAX_PAGES)) {
+              if (opened + timeouts) await page.waitForTimeout(CONFIG.GAP_MS);
+              status = 0;
+              try { await page.goto(CONFIG.VIEW_URL + item.id.slice(1), { timeout: CONFIG.WAIT_MS }); } catch { /* 아래에서 판단 */ }
+              if (status === 403 || status === 429) { blocked = status; say(`${item.id}: 응답 ${status} (막힘). 더 열지 않아요.`); break; }
+              const ok = await page.waitForSelector(CONFIG.TITLE, { timeout: CONFIG.WAIT_MS }).then(() => true, () => false);
+              if (!ok) { timeouts++; say(`${item.id}: 대기열을 통과하지 못했어요 (응답 ${status})`); continue; }
+              opened++;
+              const got = await page.evaluate(readPage, CONFIG);
+              if (got.missing.length || got.id !== item.id) { broken.push(`${item.id}: 찾지 못함 - ${got.missing.join(', ') || '같은 행사 번호(받은 번호 ' + got.id + ')'}`); say(broken[broken.length - 1]); continue; }
+              rows.push(got.row);
+              say(`${item.id}: 읽음 (장소 ${/@ \S/.test(got.row[6]) ? '있음' : '없음'})`);
+            }
+            if (rows.length) say(`시트에 넣은 줄: ${(await sheet('details', { rows })).added}건`);
+            if (blocked) { kind = '막힘'; message = `응답 ${blocked}. 다시 시도하지 말고 비교과 담당 부서에 문의하세요.`; exitCode = 1; }
+            else if (broken.length && broken.length >= Math.max(1, opened / 2)) { kind = '모양 바뀜'; message = broken.slice(0, 3).join(' / '); exitCode = 1; }
+            else if (!rows.length && timeouts) { kind = '대기열 지연'; message = `${timeouts}건 모두 시간 초과. 내일 다시 해요.`; }
+            else { message = `${rows.length}건 읽음` + (timeouts ? `, ${timeouts}건 시간 초과` : '') + (broken.length ? `, ${broken.length}건 일부 못 읽음` : ''); }
+          } catch (e) {
+            kind = e.kind || '오류'; message = String(e.message).slice(0, 300); exitCode = 1;
+          }
+          await browser.close();
+          say(`결과: ${kind} · ${message}`);
+          try { await sheet('status', { ok: exitCode === 0 && kind !== '대기열 지연', kind, message }); } catch (e) { say('시트에 결과를 알리지 못했어요: ' + e.message); }
+          if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## 비교과 상세 정보 읽기: ${exitCode ? '❌' : kind === 'ok' ? '✅' : '⚠️'} ${kind}\n\n` + log.map((s) => '- ' + s).join('\n') + '\n');
+          process.exit(exitCode);
+          JS
+          node read.mjs
